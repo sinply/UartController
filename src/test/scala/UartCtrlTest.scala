@@ -2,205 +2,975 @@ import spinal.core._
 import spinal.core.sim._
 import spinal.lib._
 
+import scala.collection.mutable
+import scala.util.Random
+
+/**
+ * UartCtrl 综合测试套件
+ *
+ * 测试覆盖：
+ * 1. 基本回环测试
+ * 2. parity=NONE跳过parity状态验证
+ * 3. 奇偶校验错误检测（EVEN/ODD）
+ * 4. 帧错误检测
+ * 5. 溢出错误检测
+ * 6. 背靠背连续帧测试
+ * 7. 随机数据流测试
+ * 8. 错误标志自动清除测试
+ * 9. 不同数据宽度测试（5-9位）
+ * 10. 不同停止位测试（1-2位）
+ * 11. 波特率配置测试
+ * 12. 边界条件和组合测试
+ * 13. 连续错误帧恢复测试
+ * 14. FIFO压力测试
+ * 15. Break检测测试
+ * 16. 动态波特率测试（自定义divWidth）
+ * 17. 自定义RX FIFO深度测试
+ */
 object UartCtrlTest {
-  def runBasicTest(dut: UartCtrl): Unit = {
-    import dut._
-    import dut.generics._
 
-    // 初始化信号
-    io.rxd #= true
-    io.tx.valid #= false
-    io.tx.payload #= 0
-    io.baudDivisor #= (clockFrequency / baudRate).toInt
+  private val seed = 0x20260325
 
-    // 等待复位完成
+  /**
+   * 通用timeout保护
+   */
+  private def waitUntilOrFail(dut: UartCtrl, timeoutCycles: Int, hint: String)(cond: => Boolean): Unit = {
+    var i = 0
+    while (i < timeoutCycles && !cond) {
+      dut.clockDomain.waitSampling()
+      i += 1
+    }
+    if (!cond) {
+      simFailure(s"Timeout after $timeoutCycles cycles: $hint")
+    }
+  }
+
+  /**
+   * 初始化DUT输入信号
+   */
+  private def initDut(dut: UartCtrl, generics: UartCtrlGenerics): Unit = {
+    dut.io.tx.valid #= false
+    dut.io.tx.payload #= 0
+    dut.io.rx.ready #= false
+    dut.io.rxd #= true
+
+    val defaultDivisor = (generics.clockFrequency / generics.baudRate).toInt
+    dut.io.baudDivisor #= defaultDivisor
+
     dut.clockDomain.waitSampling(10)
+  }
 
-    // 测试1: 发送一个字节并检查txd波形
-    println(s"Test 1: Transmit byte 0x55 with parity=${parity}")
-    val txByte = 0x55
-    io.tx.valid #= true
-    io.tx.payload #= txByte
-    dut.clockDomain.waitSamplingWhere(io.tx.ready.toBoolean)
-    io.tx.valid #= false
-
-    // 等待发送完成
-    val bitsPerFrame = 1 + dataWidth + (if (parity == ParityType.NONE) 0 else 1) + stopBits
-    val cyclesPerBit = (clockFrequency / baudRate).toInt
-    val totalCycles = bitsPerFrame * cyclesPerBit
-    dut.clockDomain.waitSampling(totalCycles + 100)
-
-    // 测试2: 回环测试，将txd连接到rxd
-    println("Test 2: Loopback test")
-    // 连接txd到rxd
-    dut.io.rxd #= dut.io.txd.toBoolean
-
-    // 发送几个字节并检查接收
-    val testBytes = List(0xAA, 0x55, 0x00, 0xFF)
-    val receivedBytes = scala.collection.mutable.ListBuffer[Int]()
-    val parityErrors = scala.collection.mutable.ListBuffer[Boolean]()
-    val frameErrors = scala.collection.mutable.ListBuffer[Boolean]()
-
-    // 监控接收流和错误
+  /**
+   * 启动持续回环驱动
+   */
+  private def startLoopbackDriver(dut: UartCtrl): Unit = {
     fork {
-      while(true) {
+      while (true) {
+        dut.io.rxd #= dut.io.txd.toBoolean
         dut.clockDomain.waitSampling()
-        if(dut.io.rx.valid.toBoolean) {
-          receivedBytes.append(dut.io.rx.payload.toInt)
-          parityErrors.append(dut.io.parityError.toBoolean)
-          frameErrors.append(dut.io.frameError.toBoolean)
-          println(s"Received byte: 0x${dut.io.rx.payload.toInt.toHexString}, parityError=${dut.io.parityError.toBoolean}, frameError=${dut.io.frameError.toBoolean}")
+      }
+    }
+  }
+
+  /**
+   * 向TX发送一个字节
+   */
+  private def sendTxByte(dut: UartCtrl, data: Int, timeoutCycles: Int = 50000): Unit = {
+    waitUntilOrFail(dut, timeoutCycles, s"TX not ready before sending 0x${data.toHexString}") {
+      dut.io.tx.ready.toBoolean
+    }
+
+    dut.io.tx.payload #= data
+    dut.io.tx.valid #= true
+
+    waitUntilOrFail(dut, timeoutCycles, s"TX handshake timeout for 0x${data.toHexString}") {
+      dut.io.tx.valid.toBoolean && dut.io.tx.ready.toBoolean
+    }
+
+    dut.clockDomain.waitSampling()
+    dut.io.tx.valid #= false
+  }
+
+  /**
+   * 从RX接收一个字节
+   */
+  private def receiveRxByte(dut: UartCtrl, timeoutCycles: Int = 50000): Int = {
+    dut.io.rx.ready #= true
+
+    waitUntilOrFail(dut, timeoutCycles, "RX handshake timeout") {
+      dut.io.rx.valid.toBoolean && dut.io.rx.ready.toBoolean
+    }
+
+    val value = dut.io.rx.payload.toBigInt.intValue
+    dut.clockDomain.waitSampling()
+    dut.io.rx.ready #= false
+
+    value
+  }
+
+  /**
+   * 监控RX流
+   */
+  private def startRxMonitor(dut: UartCtrl, receivedBytes: mutable.ArrayBuffer[Int]): Unit = {
+    fork {
+      dut.io.rx.ready #= true
+      while (true) {
+        dut.clockDomain.waitSampling()
+        if (dut.io.rx.valid.toBoolean && dut.io.rx.ready.toBoolean) {
+          receivedBytes += dut.io.rx.payload.toBigInt.intValue
         }
       }
     }
+  }
 
-    // 发送测试字节
-    for(byte <- testBytes) {
-      dut.io.tx.valid #= true
-      dut.io.tx.payload #= byte
-      dut.clockDomain.waitSamplingWhere(dut.io.tx.ready.toBoolean)
-      dut.io.tx.valid #= false
-      dut.clockDomain.waitSampling(totalCycles * 2) // 等待足够时间
+  /**
+   * 手动注入UART帧到RX线
+   */
+  private def injectRxFrame(
+    dut: UartCtrl,
+    generics: UartCtrlGenerics,
+    data: Int,
+    badParity: Boolean = false,
+    badStop: Boolean = false
+  ): Unit = {
+    import generics._
+
+    val cyclesPerBit = (clockFrequency / baudRate).toInt
+
+    def calculateParity(data: Int, width: Int, parityType: spinal.core.SpinalEnumElement[ParityType.type]): Boolean = {
+      val onesCount = (0 until width).map(i => (data >> i) & 1).sum
+      parityType match {
+        case ParityType.EVEN => (onesCount % 2) == 1
+        case ParityType.ODD  => (onesCount % 2) == 0
+        case _ => false
+      }
     }
 
-    // 等待所有字节接收完成
-    dut.clockDomain.waitSampling(totalCycles * 2 * testBytes.length)
-
-    // 检查接收到的字节
-    if(receivedBytes.toList == testBytes) {
-      println("Loopback test PASSED")
-    } else {
-      println(s"Loopback test FAILED. Expected $testBytes, got $receivedBytes")
+    def driveBit(bit: Boolean): Unit = {
+      dut.io.rxd #= bit
+      dut.clockDomain.waitSampling(cyclesPerBit)
     }
 
-    // 检查错误标志（应该都为false，因为回环测试）
-    if(parityErrors.forall(_ == false) && frameErrors.forall(_ == false)) {
-      println("Error detection PASSED")
-    } else {
-      println(s"Error detection FAILED. parityErrors=$parityErrors, frameErrors=$frameErrors")
+    driveBit(true)  // 空闲
+    driveBit(false) // 起始位
+
+    // 数据位 (LSB first)
+    for (i <- 0 until dataWidth) {
+      driveBit(((data >> i) & 1) != 0)
     }
 
-    // 测试3: 动态波特率更改
-    println("Test 3: Dynamic baud rate change")
-    // 将波特率分频系数改为原来的一半（波特率加倍）
-    val newDivisor = (clockFrequency / baudRate).toInt / 2
-    dut.io.baudDivisor #= newDivisor
-    dut.clockDomain.waitSampling(100)
+    // 奇偶校验位
+    if (parity != ParityType.NONE) {
+      val correctParity = calculateParity(data, dataWidth, parity)
+      driveBit(if (badParity) !correctParity else correctParity)
+    }
 
-    // 重置连接
+    // 停止位
+    for (_ <- 0 until stopBits) {
+      driveBit(!badStop)
+    }
+
+    driveBit(true) // 返回空闲
+  }
+
+  /**
+   * 注入Break信号（RX长时间为低）
+   */
+  private def injectBreak(dut: UartCtrl, generics: UartCtrlGenerics, bitTimes: Int = 15): Unit = {
+    val cyclesPerBit = (generics.clockFrequency / generics.baudRate).toInt
+
+    // Drive RX low for extended period
+    dut.io.rxd #= false
+    dut.clockDomain.waitSampling(cyclesPerBit * bitTimes)
+
+    // Return to idle
     dut.io.rxd #= true
-    dut.clockDomain.waitSampling(100)
-
-    println("Basic tests completed")
+    dut.clockDomain.waitSampling(cyclesPerBit * 2)
   }
 
-  def testParityEven(): Unit = {
-    println("\n=== Testing EVEN Parity ===")
-    SimConfig.withWave.compile(new UartCtrl(UartCtrlGenerics(
-      clockFrequency = 50 MHz,
-      baudRate = 115200 Hz,
-      parity = ParityType.EVEN
-    ))).doSim { dut =>
-      dut.clockDomain.forkStimulus(period = 20)
-      runBasicTest(dut)
-    }
-  }
+  // ============================================
+  // 测试用例
+  // ============================================
 
-  def testParityOdd(): Unit = {
-    println("\n=== Testing ODD Parity ===")
-    SimConfig.withWave.compile(new UartCtrl(UartCtrlGenerics(
-      clockFrequency = 50 MHz,
-      baudRate = 115200 Hz,
-      parity = ParityType.ODD
-    ))).doSim { dut =>
-      dut.clockDomain.forkStimulus(period = 20)
-      runBasicTest(dut)
-    }
-  }
+  /**
+   * 测试1: 基本回环测试
+   */
+  def testBasicLoopback(): Unit = {
+    println("\n=== 测试1: 基本回环测试 ===")
 
-  def testParityNone(): Unit = {
-    println("\n=== Testing NO Parity ===")
-    SimConfig.withWave.compile(new UartCtrl(UartCtrlGenerics(
+    val generics = UartCtrlGenerics(
       clockFrequency = 50 MHz,
       baudRate = 115200 Hz,
       parity = ParityType.NONE
-    ))).doSim { dut =>
-      dut.clockDomain.forkStimulus(period = 20)
-      runBasicTest(dut)
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, generics)
+      startLoopbackDriver(dut)
+
+      val testBytes = List(0xAA, 0x55, 0x00, 0xFF, 0x33)
+
+      testBytes.foreach { expected =>
+        sendTxByte(dut, expected)
+        val received = receiveRxByte(dut, timeoutCycles = 100000)
+        assert(received == expected, f"回环测试失败: 期望0x$expected%02X, 收到0x$received%02X")
+        println(f"  ✓ 收到字节: 0x$received%02X")
+      }
+
+      println("  基本回环测试通过")
     }
   }
 
-  def testParityErrorDetection(): Unit = {
-    println("\n=== Testing Parity Error Detection ===")
-    SimConfig.withWave.compile(new UartCtrl(UartCtrlGenerics(
+  /**
+   * 测试2: 验证parity=NONE时正确跳过parity状态
+   */
+  def testParityNoneSkip(): Unit = {
+    println("\n=== 测试2: 验证parity=NONE跳过parity状态 ===")
+
+    val genericsNone = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      parity = ParityType.NONE
+    )
+
+    var cyclesNone = 0
+    SimConfig.withWave.compile(new UartCtrl(genericsNone)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, genericsNone)
+
+      sendTxByte(dut, 0x55)
+
+      waitUntilOrFail(dut, 10000, "TX未进入忙状态") {
+        !dut.io.tx.ready.toBoolean
+      }
+
+      cyclesNone = 0
+      while (!dut.io.tx.ready.toBoolean && cyclesNone < 100000) {
+        dut.clockDomain.waitSampling()
+        cyclesNone += 1
+      }
+
+      assert(cyclesNone < 100000, "TX忙状态超时")
+    }
+
+    val genericsEven = UartCtrlGenerics(
       clockFrequency = 50 MHz,
       baudRate = 115200 Hz,
       parity = ParityType.EVEN
-    ))).doSim { dut =>
-      import dut._
-      import dut.generics._
+    )
 
-      dut.clockDomain.forkStimulus(period = 20)
+    var cyclesEven = 0
+    SimConfig.withWave.compile(new UartCtrl(genericsEven)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, genericsEven)
 
-      // 初始化信号
-      io.rxd #= true
-      io.tx.valid #= false
-      io.tx.payload #= 0
-      io.baudDivisor #= (clockFrequency / baudRate).toInt
+      sendTxByte(dut, 0x55)
 
-      dut.clockDomain.waitSampling(10)
-
-      // 发送一个字节（0x55，二进制01010101，有4个1，偶校验位应为0）
-      // 但我们将手动控制rxd来模拟错误的奇偶校验位
-      println("Testing parity error detection...")
-
-      // 手动模拟一个带有错误奇偶校验位的UART帧
-      // 我们将直接控制rxd信号来模拟接收
-      val testByte = 0x55 // 01010101，偶数个1
-      val bitsPerFrame = 1 + dataWidth + 1 + stopBits // 偶校验，有奇偶校验位
-      val cyclesPerBit = (clockFrequency / baudRate).toInt
-
-      // 在后台模拟接收带有错误奇偶校验的数据
-      fork {
-        dut.clockDomain.waitSampling(100)
-
-        // 发送起始位
-        dut.io.rxd #= false
-        dut.clockDomain.waitSampling(cyclesPerBit)
-
-        // 发送数据位（LSB first）
-        for(i <- 0 until dataWidth) {
-          dut.io.rxd #= ((testByte >> i) & 1) != 0
-          dut.clockDomain.waitSampling(cyclesPerBit)
-        }
-
-        // 发送错误的奇偶校验位（应该是0，但我们发送1）
-        dut.io.rxd #= true // 错误：应该是0（偶校验）
-        dut.clockDomain.waitSampling(cyclesPerBit)
-
-        // 发送停止位
-        dut.io.rxd #= true
-        dut.clockDomain.waitSampling(cyclesPerBit * stopBits)
-
-        dut.io.rxd #= true
+      waitUntilOrFail(dut, 10000, "TX未进入忙状态") {
+        !dut.io.tx.ready.toBoolean
       }
 
-      // 等待接收完成并检查错误标志
-      dut.clockDomain.waitSampling(cyclesPerBit * bitsPerFrame + 200)
-
-      if(dut.io.parityError.toBoolean) {
-        println("Parity error detection PASSED: correctly detected parity error")
-      } else {
-        println("Parity error detection FAILED: did not detect parity error")
+      cyclesEven = 0
+      while (!dut.io.tx.ready.toBoolean && cyclesEven < 100000) {
+        dut.clockDomain.waitSampling()
+        cyclesEven += 1
       }
+
+      assert(cyclesEven < 100000, "TX忙状态超时")
+    }
+
+    val cyclesPerBit = (50000000 / 115200).toInt
+    val expectedDifference = cyclesPerBit
+
+    println(f"  parity=NONE传输周期: $cyclesNone")
+    println(f"  parity=EVEN传输周期: $cyclesEven")
+    println(f"  预期差异(1个bit): $expectedDifference")
+    println(f"  实际差异: ${cyclesEven - cyclesNone}")
+
+    assert((cyclesEven - cyclesNone) == expectedDifference,
+      f"parity=NONE未正确跳过parity状态: 预期差异$expectedDifference, 实际差异${cyclesEven - cyclesNone}")
+
+    println("  parity=NONE跳过parity状态测试通过")
+  }
+
+  /**
+   * 测试3: 奇偶校验错误检测 (EVEN和ODD)
+   */
+  def testParityErrorDetection(): Unit = {
+    println("\n=== 测试3: 奇偶校验错误检测 ===")
+
+    // 测试EVEN parity
+    val genericsEven = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      parity = ParityType.EVEN
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(genericsEven)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, genericsEven)
+
+      injectRxFrame(dut, genericsEven, data = 0x55, badParity = true)
+
+      waitUntilOrFail(dut, 100000, "parityError未置位") {
+        dut.io.parityError.toBoolean
+      }
+
+      assert(dut.io.parityError.toBoolean, "EVEN奇偶校验错误标志应置位")
+      assert(!dut.io.frameError.toBoolean, "帧错误标志不应置位")
+      assert(!dut.io.overflowError.toBoolean, "溢出错误标志不应置位")
+      println("  ✓ EVEN奇偶校验错误检测正确")
+    }
+
+    // 测试ODD parity
+    val genericsOdd = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      parity = ParityType.ODD
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(genericsOdd)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, genericsOdd)
+
+      injectRxFrame(dut, genericsOdd, data = 0xAA, badParity = true)
+
+      waitUntilOrFail(dut, 100000, "parityError未置位") {
+        dut.io.parityError.toBoolean
+      }
+
+      assert(dut.io.parityError.toBoolean, "ODD奇偶校验错误标志应置位")
+      println("  ✓ ODD奇偶校验错误检测正确")
+    }
+
+    println("  奇偶校验错误检测测试通过")
+  }
+
+  /**
+   * 测试4: 帧错误检测
+   */
+  def testFrameErrorDetection(): Unit = {
+    println("\n=== 测试4: 帧错误检测 ===")
+
+    val generics = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      parity = ParityType.NONE
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, generics)
+
+      injectRxFrame(dut, generics, data = 0xAA, badStop = true)
+
+      waitUntilOrFail(dut, 100000, "frameError未置位") {
+        dut.io.frameError.toBoolean
+      }
+
+      assert(dut.io.frameError.toBoolean, "帧错误标志应置位")
+      assert(!dut.io.parityError.toBoolean, "奇偶校验错误标志不应置位")
+      assert(!dut.io.overflowError.toBoolean, "溢出错误标志不应置位")
+
+      println("  ✓ 帧错误检测正确")
+      println("  帧错误检测测试通过")
     }
   }
 
+  /**
+   * 测试5: 溢出错误检测
+   */
+  def testOverflowErrorDetection(): Unit = {
+    println("\n=== 测试5: 溢出错误检测 ===")
+
+    val generics = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      parity = ParityType.NONE
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, generics)
+
+      dut.io.rx.ready #= false
+
+      val frames = List(0x11, 0x22, 0x33, 0x44, 0x55, 0x66)
+
+      fork {
+        for (frame <- frames) {
+          injectRxFrame(dut, generics, data = frame)
+        }
+      }
+
+      waitUntilOrFail(dut, 200000, "overflowError未置位") {
+        dut.io.overflowError.toBoolean
+      }
+
+      assert(dut.io.overflowError.toBoolean, "溢出错误标志应置位")
+      println("  ✓ 溢出错误检测正确")
+      println("  溢出错误检测测试通过")
+    }
+  }
+
+  /**
+   * 测试6: 背靠背连续帧测试
+   */
+  def testBackToBackFrames(): Unit = {
+    println("\n=== 测试6: 背靠背连续帧测试 ===")
+
+    val generics = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      parity = ParityType.NONE
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, generics)
+      startLoopbackDriver(dut)
+
+      val testData = (0 until 32).map(i => (i * 7) & 0xFF)
+      val receivedBytes = mutable.ArrayBuffer[Int]()
+      startRxMonitor(dut, receivedBytes)
+
+      testData.foreach { byte =>
+        sendTxByte(dut, byte)
+      }
+
+      waitUntilOrFail(dut, 500000, "未接收到所有数据") {
+        receivedBytes.size >= testData.size
+      }
+
+      for (i <- testData.indices) {
+        val expected = testData(i)
+        val actual = receivedBytes(i)
+        assert(actual == expected, f"背靠背测试失败: 位置$i, 期望0x$expected%02X, 收到0x$actual%02X")
+      }
+
+      println(f"  ✓ 成功发送和接收${testData.size}个背靠背帧")
+      println("  背靠背连续帧测试通过")
+    }
+  }
+
+  /**
+   * 测试7: 随机数据流测试
+   */
+  def testRandomDataStream(): Unit = {
+    println("\n=== 测试7: 随机数据流测试 ===")
+
+    val generics = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      parity = ParityType.NONE
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, generics)
+      startLoopbackDriver(dut)
+
+      val rnd = new Random(seed)
+      val testData = (0 until 128).map(_ => rnd.nextInt(256))
+      val receivedBytes = mutable.ArrayBuffer[Int]()
+      startRxMonitor(dut, receivedBytes)
+
+      testData.foreach { byte =>
+        sendTxByte(dut, byte)
+      }
+
+      waitUntilOrFail(dut, 1000000, "未接收到所有随机数据") {
+        receivedBytes.size >= testData.size
+      }
+
+      for (i <- testData.indices) {
+        val expected = testData(i)
+        val actual = receivedBytes(i)
+        assert(actual == expected, f"随机数据流测试失败: 位置$i, 期望0x$expected%02X, 收到0x$actual%02X")
+      }
+
+      println(f"  ✓ 成功发送和接收${testData.size}个随机字节")
+      println("  随机数据流测试通过")
+    }
+  }
+
+  /**
+   * 测试8: 错误标志自动清除测试
+   */
+  def testErrorAutoClear(): Unit = {
+    println("\n=== 测试8: 错误标志自动清除测试 ===")
+
+    val generics = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      parity = ParityType.EVEN
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, generics)
+
+      // 步骤1: 注入错误帧，设置错误标志
+      injectRxFrame(dut, generics, data = 0x33, badParity = true)
+
+      // 等待错误标志置位
+      waitUntilOrFail(dut, 100000, "parityError未置位") {
+        dut.io.parityError.toBoolean
+      }
+
+      assert(dut.io.parityError.toBoolean, "奇偶校验错误标志应置位")
+      println("  ✓ 步骤1: 错误标志成功置位")
+
+      // 步骤2: 注入正确帧，错误标志应自动清除
+      injectRxFrame(dut, generics, data = 0x55, badParity = false)
+
+      dut.clockDomain.waitSampling(10)
+
+      // 验证错误标志已清除
+      assert(!dut.io.parityError.toBoolean, "奇偶校验错误标志应在新的帧开始时自动清除")
+      assert(!dut.io.frameError.toBoolean, "帧错误标志应保持低电平")
+      assert(!dut.io.overflowError.toBoolean, "溢出错误标志应保持低电平")
+
+      println("  ✓ 步骤2: 错误标志成功自动清除")
+      println("  错误标志自动清除测试通过")
+    }
+  }
+
+  /**
+   * 测试9: 不同数据宽度测试（5-9位）
+   */
+  def testDataWidths(): Unit = {
+    println("\n=== 测试9: 不同数据宽度测试 ===")
+
+    val dataWidths = List(5, 6, 7, 8, 9)
+
+    for (width <- dataWidths) {
+      val generics = UartCtrlGenerics(
+        clockFrequency = 50 MHz,
+        baudRate = 115200 Hz,
+        dataWidth = width,
+        parity = ParityType.NONE
+      )
+
+      SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+        dut.clockDomain.forkStimulus(20)
+        initDut(dut, generics)
+        startLoopbackDriver(dut)
+
+        // 生成适合当前数据宽度的测试数据
+        val maxValue = (1 << width) - 1
+        val testValues = List(0, maxValue, maxValue >> 1, 0x55 & maxValue, 0xAA & maxValue)
+
+        testValues.foreach { expected =>
+          sendTxByte(dut, expected)
+          val received = receiveRxByte(dut, timeoutCycles = 100000)
+
+          val maskedReceived = received & maxValue
+          assert(maskedReceived == expected,
+            f"数据宽度${width}测试失败: 期望0x$expected%02X, 收到0x$maskedReceived%02X")
+        }
+
+        println(f"  ✓ 数据宽度${width}位测试通过")
+      }
+    }
+
+    println("  不同数据宽度测试通过")
+  }
+
+  /**
+   * 测试10: 不同停止位测试（1-2位）
+   */
+  def testStopBits(): Unit = {
+    println("\n=== 测试10: 不同停止位测试 ===")
+
+    val stopBitsList = List(1, 2)
+
+    for (stopBits <- stopBitsList) {
+      val generics = UartCtrlGenerics(
+        clockFrequency = 50 MHz,
+        baudRate = 115200 Hz,
+        stopBits = stopBits,
+        parity = ParityType.NONE
+      )
+
+      SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+        dut.clockDomain.forkStimulus(20)
+        initDut(dut, generics)
+        startLoopbackDriver(dut)
+
+        val testBytes = List(0x55, 0xAA, 0xFF)
+
+        testBytes.foreach { expected =>
+          sendTxByte(dut, expected)
+          val received = receiveRxByte(dut, timeoutCycles = 100000)
+          assert(received == expected, f"停止位${stopBits}测试失败: 期望0x$expected%02X, 收到0x$received%02X")
+        }
+
+        println(f"  ✓ ${stopBits}个停止位测试通过")
+      }
+    }
+
+    println("  不同停止位测试通过")
+  }
+
+  /**
+   * 测试11: 波特率配置测试
+   */
+  def testBaudRateConfig(): Unit = {
+    println("\n=== 测试11: 波特率配置测试 ===")
+
+    // 测试不同初始波特率配置
+    val baudRates = List(115200, 230400, 460800)
+
+    for (baudRate <- baudRates) {
+      val generics = UartCtrlGenerics(
+        clockFrequency = 50 MHz,
+        baudRate = baudRate Hz,
+        parity = ParityType.NONE
+      )
+
+      SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+        dut.clockDomain.forkStimulus(20)
+        initDut(dut, generics)
+        startLoopbackDriver(dut)
+
+        val testByte = 0x55
+        sendTxByte(dut, testByte)
+        val received = receiveRxByte(dut, timeoutCycles = 100000)
+        assert(received == testByte, f"波特率${baudRate}测试失败")
+      }
+
+      println(f"  ✓ 波特率${baudRate}测试通过")
+    }
+
+    println("  波特率配置测试通过")
+  }
+
+  /**
+   * 测试12: 边界条件和组合测试
+   */
+  def testBoundaryConditions(): Unit = {
+    println("\n=== 测试12: 边界条件和组合测试 ===")
+
+    // 测试最大配置：9位数据 + 2停止位 + ODD校验
+    val maxConfig = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      dataWidth = 9,
+      stopBits = 2,
+      parity = ParityType.ODD
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(maxConfig)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, maxConfig)
+      startLoopbackDriver(dut)
+
+      // 测试边界值
+      val testValues = List(0x000, 0x1FF, 0x155, 0x0AA) // 9位边界值
+
+      testValues.foreach { expected =>
+        sendTxByte(dut, expected)
+        val received = receiveRxByte(dut, timeoutCycles = 150000)
+        assert(received == expected, f"最大配置测试失败: 期望0x$expected%03X, 收到0x$received%03X")
+      }
+
+      println("  ✓ 最大配置(9位+2停止位+ODD)测试通过")
+    }
+
+    // 测试最小配置：5位数据 + 1停止位 + 无校验
+    val minConfig = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      dataWidth = 5,
+      stopBits = 1,
+      parity = ParityType.NONE
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(minConfig)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, minConfig)
+      startLoopbackDriver(dut)
+
+      val testValues = List(0x00, 0x1F, 0x15, 0x0A) // 5位边界值
+
+      testValues.foreach { expected =>
+        sendTxByte(dut, expected)
+        val received = receiveRxByte(dut, timeoutCycles = 100000)
+        assert(received == expected, f"最小配置测试失败: 期望0x$expected%02X, 收到0x$received%02X")
+      }
+
+      println("  ✓ 最小配置(5位+1停止位+NONE)测试通过")
+    }
+
+    println("  边界条件和组合测试通过")
+  }
+
+  /**
+   * 测试13: 连续错误帧恢复测试
+   */
+  def testConsecutiveErrorRecovery(): Unit = {
+    println("\n=== 测试13: 连续错误帧恢复测试 ===")
+
+    val generics = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      parity = ParityType.EVEN
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, generics)
+
+      // 注入一个错误帧
+      injectRxFrame(dut, generics, data = 0x55, badParity = true)
+
+      // 等待帧完成并检测错误
+      val cyclesPerBit = (generics.clockFrequency / generics.baudRate).toInt
+      dut.clockDomain.waitSampling(cyclesPerBit * 15) // 等待帧完成
+
+      assert(dut.io.parityError.toBoolean, "奇偶校验错误标志应置位")
+      println("  ✓ 错误帧被检测")
+
+      // 注入正确帧，验证错误标志清除
+      injectRxFrame(dut, generics, data = 0xAA, badParity = false)
+
+      // 等待新帧的下降沿触发错误标志清除
+      dut.clockDomain.waitSampling(cyclesPerBit * 2)
+
+      // 错误标志应该在新帧开始时被清除
+      assert(!dut.io.parityError.toBoolean, "错误标志应在新的下降沿时清除")
+      println("  ✓ 错误标志成功清除")
+
+      println("  连续错误帧恢复测试通过")
+    }
+  }
+
+  /**
+   * 测试14: FIFO压力测试
+   */
+  def testFifoStress(): Unit = {
+    println("\n=== 测试14: FIFO压力测试 ===")
+
+    val generics = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      parity = ParityType.NONE
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, generics)
+      startLoopbackDriver(dut)
+
+      val testData = (0 until 64).map(i => (i * 17) & 0xFF)
+      val receivedBytes = mutable.ArrayBuffer[Int]()
+
+      // 交替发送和接收，测试FIFO压力
+      fork {
+        testData.foreach { byte =>
+          sendTxByte(dut, byte)
+        }
+      }
+
+      fork {
+        dut.io.rx.ready #= true
+        while (receivedBytes.size < testData.size) {
+          dut.clockDomain.waitSampling()
+          if (dut.io.rx.valid.toBoolean && dut.io.rx.ready.toBoolean) {
+            receivedBytes += dut.io.rx.payload.toBigInt.intValue
+          }
+        }
+      }.join()
+
+      // 验证数据完整性
+      for (i <- testData.indices) {
+        assert(receivedBytes(i) == testData(i),
+          f"FIFO压力测试失败: 位置$i, 期望0x${testData(i)}%02X, 收到0x${receivedBytes(i)}%02X")
+      }
+
+      println(f"  ✓ FIFO压力测试通过 (${testData.size}字节)")
+      println("  FIFO压力测试通过")
+    }
+  }
+
+  /**
+   * 测试15: Break检测测试
+   */
+  def testBreakDetection(): Unit = {
+    println("\n=== 测试15: Break检测测试 ===")
+
+    val generics = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      parity = ParityType.NONE
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, generics)
+
+      // 验证初始状态：breakDetected应为false
+      assert(!dut.io.breakDetected.toBoolean, "初始状态breakDetected应为false")
+
+      val cyclesPerBit = (generics.clockFrequency / generics.baudRate).toInt
+
+      // 驱动RX低电平（Break信号）
+      dut.io.rxd #= false
+
+      // 等待break检测（12+ bit times）
+      dut.clockDomain.waitSampling(cyclesPerBit * 13)
+
+      // 验证break被检测到
+      assert(dut.io.breakDetected.toBoolean, "Break信号应被检测到")
+      println("  ✓ Break信号检测正确")
+
+      // 继续保持低电平一段时间
+      dut.clockDomain.waitSampling(cyclesPerBit * 3)
+
+      // 仍然应该检测到break
+      assert(dut.io.breakDetected.toBoolean, "Break期间breakDetected应保持true")
+
+      // 返回空闲状态
+      dut.io.rxd #= true
+
+      // 等待清除延迟（2 bit times后清除）
+      dut.clockDomain.waitSampling(cyclesPerBit * 3)
+
+      // 验证break标志已清除
+      assert(!dut.io.breakDetected.toBoolean, "RX返回高电平后break标志应清除")
+      println("  ✓ Break标志正确清除")
+
+      println("  Break检测测试通过")
+    }
+  }
+
+  /**
+   * 测试16: 动态波特率测试（自定义divWidth）
+   */
+  def testDynamicBaudRate(): Unit = {
+    println("\n=== 测试16: 动态波特率测试 ===")
+
+    // 使用较大的divWidth支持更宽的波特率范围
+    val generics = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 9600 Hz,  // 低默认波特率
+      divWidth = 16,       // 足够宽支持多种波特率
+      parity = ParityType.NONE
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, generics)
+      startLoopbackDriver(dut)
+
+      // 测试默认波特率 (9600)
+      sendTxByte(dut, 0x55, timeoutCycles = 500000)
+      val received1 = receiveRxByte(dut, timeoutCycles = 500000)
+      assert(received1 == 0x55, f"波特率9600测试失败")
+      println("  ✓ 波特率9600测试通过")
+
+      // 动态切换到更高波特率 (115200)
+      val divisor115200 = 50000000 / 115200
+      dut.io.baudDivisor #= divisor115200
+      dut.clockDomain.waitSampling(1000)
+
+      sendTxByte(dut, 0xAA, timeoutCycles = 100000)
+      val received2 = receiveRxByte(dut, timeoutCycles = 100000)
+      assert(received2 == 0xAA, f"动态波特率115200测试失败")
+      println("  ✓ 动态波特率115200测试通过")
+
+      // 切换到更高波特率 (230400)
+      val divisor230400 = 50000000 / 230400
+      dut.io.baudDivisor #= divisor230400
+      dut.clockDomain.waitSampling(1000)
+
+      sendTxByte(dut, 0x33, timeoutCycles = 50000)
+      val received3 = receiveRxByte(dut, timeoutCycles = 50000)
+      assert(received3 == 0x33, f"动态波特率230400测试失败")
+      println("  ✓ 动态波特率230400测试通过")
+
+      println("  动态波特率测试通过")
+    }
+  }
+
+  /**
+   * 测试17: 自定义RX FIFO深度测试
+   */
+  def testCustomRxFifoDepth(): Unit = {
+    println("\n=== 测试17: 自定义RX FIFO深度测试 ===")
+
+    // 测试不同的FIFO深度
+    val depths = List(1, 4, 8)
+
+    for (depth <- depths) {
+      val generics = UartCtrlGenerics(
+        clockFrequency = 50 MHz,
+        baudRate = 115200 Hz,
+        rxDepth = depth,
+        parity = ParityType.NONE
+      )
+
+      SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+        dut.clockDomain.forkStimulus(20)
+        initDut(dut, generics)
+        startLoopbackDriver(dut)
+
+        // 发送足够数据填满FIFO
+        val testCount = depth + 2
+        val receivedBytes = mutable.ArrayBuffer[Int]()
+        startRxMonitor(dut, receivedBytes)
+
+        for (i <- 0 until testCount) {
+          sendTxByte(dut, i)
+        }
+
+        // 等待接收
+        waitUntilOrFail(dut, 500000, s"未接收到足够数据 at depth $depth") {
+          receivedBytes.size >= depth
+        }
+
+        // 验证前depth个数据正确
+        for (i <- 0 until depth) {
+          assert(receivedBytes(i) == i, f"RX FIFO深度${depth}测试失败: 位置$i, 期望$i, 收到${receivedBytes(i)}")
+        }
+
+        println(f"  ✓ RX FIFO深度${depth}测试通过")
+      }
+    }
+
+    println("  自定义RX FIFO深度测试通过")
+  }
+
+  /**
+   * 运行所有测试
+   */
   def main(args: Array[String]): Unit = {
-    testParityNone()
-    testParityEven()
-    testParityOdd()
+    println("=" * 60)
+    println("开始运行UartCtrl综合测试套件...")
+    println("=" * 60)
+
+    testBasicLoopback()
+    testParityNoneSkip()
     testParityErrorDetection()
-    println("\nAll tests completed!")
+    testFrameErrorDetection()
+    testOverflowErrorDetection()
+    testBackToBackFrames()
+    testRandomDataStream()
+    testErrorAutoClear()
+    testDataWidths()
+    testStopBits()
+    testBaudRateConfig()
+    testBoundaryConditions()
+    testConsecutiveErrorRecovery()
+    testFifoStress()
+    testBreakDetection()
+    testDynamicBaudRate()
+    testCustomRxFifoDepth()
+
+    println("=" * 60)
+    println("所有测试通过! ✓")
+    println("=" * 60)
   }
 }
