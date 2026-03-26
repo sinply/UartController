@@ -1,110 +1,133 @@
 # UART Controller in SpinalHDL
 
-## 概述
-这是一个使用SpinalHDL实现的UART控制器，支持可配置的波特率、时钟频率、数据位、停止位和奇偶校验。
+## Overview
+A fully-featured UART controller implemented in SpinalHDL with configurable baud rate, data width, stop bits, parity, and RX FIFO depth.
 
-## 功能特性
-- 可配置的波特率（通过时钟分频系数）
-- 可配置的数据位宽度（默认8位）
-- 可配置的停止位（默认1位）
-- 可配置的奇偶校验（无/偶校验/奇校验）
-- 发送和接收独立流接口
-- 不支持硬件流控（RTS/CTS）
+## Features
+- **Configurable baud rate** via clock divisor (runtime adjustable)
+- **Configurable data width** (5-9 bits, default: 8)
+- **Configurable stop bits** (1-2 bits, default: 1)
+- **Configurable parity** (NONE/EVEN/ODD, default: NONE)
+- **Configurable RX FIFO depth** (default: 4)
+- **Custom divisor width** for dynamic baud rate switching
+- **Break detection** (RX low for >12 bit times)
+- **Error detection**: parity error, frame error, overflow error
+- **Stream interfaces** with backpressure support
+- **Metastability protection** via triple-register synchronization
 
-## 文件结构
+## File Structure
 ```
-UartCtrl.scala          # UART控制器主模块
-src/test/scala/UartCtrlTest.scala  # 仿真测试
-build.sbt               # SBT构建配置
-project/build.properties # SBT版本配置
-README.md              # 说明文档
+src/main/scala/UartCtrl.scala    # Main UART controller module
+src/test/scala/UartCtrlTest.scala # Comprehensive test suite
+build.sbt                        # SBT build configuration
+project/build.properties         # SBT version configuration
+CLAUDE.md                        # Detailed design documentation
+README.md                        # This file
 ```
 
-## 模块接口
-### 参数类 `UartCtrlGenerics`
-- `clockFrequency`: 时钟频率（默认50MHz）
-- `baudRate`: 波特率（默认115200）
-- `dataWidth`: 数据位宽度（默认8）
-- `stopBits`: 停止位数（默认1）
-- `parity`: 奇偶校验类型（默认无）
+## Configuration Parameters
 
-### IO端口
-- `txd`: 串行发送输出
-- `rxd`: 串行接收输入
-- `tx`: 发送流接口（Slave）
-- `rx`: 接收流接口（Master）
-- `baudDivisor`: 波特率分频系数（动态可配置）
-- `parityError`: 奇偶校验错误标志（高有效）
-- `frameError`: 帧错误标志（停止位错误，高有效）
-- `overflowError`: 溢出错误标志（接收缓冲区满，高有效）
+### `UartCtrlGenerics`
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `clockFrequency` | HertzNumber | 50 MHz | System clock frequency |
+| `baudRate` | HertzNumber | 115200 Hz | Default baud rate |
+| `dataWidth` | Int | 8 | Data bits per frame (5-9) |
+| `stopBits` | Int | 1 | Stop bits per frame (1-2) |
+| `parity` | Enum | NONE | Parity type (NONE/EVEN/ODD) |
+| `rxDepth` | Int | 4 | RX FIFO depth (>=1) |
+| `divWidth` | Int | -1 | Baud divisor width (-1=auto) |
 
-## 使用示例
-### 生成Verilog代码
-运行以下命令生成Verilog代码：
+## I/O Ports
+
+| Signal | Direction | Description |
+|--------|-----------|-------------|
+| `txd` | out | Transmit data line |
+| `rxd` | in | Receive data line |
+| `tx` | slave Stream | TX data input with backpressure |
+| `rx` | master Stream | RX data output with backpressure |
+| `baudDivisor` | in UInt | Baud rate divisor (runtime configurable) |
+| `parityError` | out Bool | Parity error flag |
+| `frameError` | out Bool | Frame error flag (stop bit error) |
+| `overflowError` | out Bool | RX FIFO overflow flag |
+| `breakDetected` | out Bool | Break condition detected |
+
+## Usage
+
+### Generate Verilog
 ```bash
+# Using SBT (default)
 sbt "runMain UartCtrl"
-```
-生成的Verilog文件将保存在`rtl/`目录中。
 
-### 运行仿真测试
-运行以下命令执行仿真测试：
+# Output: rtl/UartCtrl.v
+```
+
+### Run Tests
 ```bash
-sbt test
+# Run all tests with SBT
+sbt ";Test/compile;Test/runMain UartCtrlTest"
+
+# Tests include:
+# 1.  Basic loopback
+# 2.  Parity NONE skip verification
+# 3.  Parity error detection (EVEN/ODD)
+# 4.  Frame error detection
+# 5.  Overflow error detection
+# 6.  Back-to-back frames
+# 7.  Random data streams
+# 8.  Error flag auto-clear
+# 9.  Data width variations (5-9 bits)
+# 10. Stop bit variations (1-2 bits)
+# 11. Baud rate configuration
+# 12. Boundary conditions
+# 13. Consecutive error recovery
+# 14. FIFO stress test
+# 15. Break detection
+# 16. Dynamic baud rate (custom divWidth)
+# 17. Custom RX FIFO depth
 ```
-测试将执行：
-1. **无奇偶校验测试**：基本功能验证
-2. **偶校验测试**：验证偶校验功能
-3. **奇校验测试**：验证奇校验功能
-4. **奇偶校验错误检测测试**：验证错误检测功能
-5. **回环测试**：验证发送和接收一致性
-6. **动态波特率测试**：验证波特率动态更改
 
-## 设计说明
-### 波特率生成
-使用分频计数器产生波特率时钟使能信号：
+### Example Instantiation
+```scala
+// Default configuration
+val uart = new UartCtrl(UartCtrlGenerics())
+
+// Custom configuration
+val uart = new UartCtrl(UartCtrlGenerics(
+  clockFrequency = 100 MHz,
+  baudRate = 921600 Hz,
+  dataWidth = 8,
+  stopBits = 1,
+  parity = ParityType.EVEN,
+  rxDepth = 16,
+  divWidth = 16  // Support wider baud rate range
+))
 ```
-baudTick = (baudCounter == 0)
-```
-分频系数通过`baudDivisor`输入动态配置。
 
-### 发送器
-发送器状态机：
-1. 空闲状态：等待有效数据
-2. 发送起始位（低电平）
-3. 发送数据位（LSB first）
-4. 发送奇偶校验位（如果启用）
-5. 发送停止位（高电平）
+## Architecture
 
-### 接收器
-接收器特性：
-- 双重同步消除亚稳态
-- 在每位中间采样提高抗噪性
-- 奇偶校验错误检测（支持偶校验/奇校验）
-- 帧错误检测（停止位校验）
-- 错误标志与接收数据同步输出
+### TX Path
+1. **FrameBuilder**: Constructs complete UART frame with start bit, data bits, parity (if enabled), and stop bits
+2. **Serializer**: State machine shifts out frame bits LSB-first on baud tick
 
-## 验证
-测试用例包括：
-1. **奇偶校验测试**：测试无校验、偶校验、奇校验三种模式
-2. **错误检测测试**：验证奇偶校验错误检测功能
-3. **回环测试**：验证发送和接收数据一致性
-4. **错误标志测试**：验证奇偶校验和帧错误标志
-5. **动态波特率测试**：验证运行时波特率切换
+### RX Path (Five-Stage Pipeline)
+1. **LineSync**: Triple-register synchronization for metastability protection
+2. **StartQualifier**: Validates start bit with half-bit confirmation
+3. **BitSampler**: Samples bits at bit centers using half-tick phase alignment
+4. **FrameChecker**: Validates parity and stop bits
+5. **StreamFifo**: Configurable-depth RX buffering
 
-## 已知问题
-1. SBT启动可能需要正确的Java环境
-2. 如果遇到"sbt-launch.jar"错误，请检查SBT安装路径
+### Error Handling
+- **Parity Error**: Received parity mismatch
+- **Frame Error**: Stop bit(s) not high
+- **Overflow Error**: RX FIFO full when new frame arrives
+- **Break Error**: RX low for >12 bit times
+- All error flags auto-clear on new frame start (except break, which clears when RX returns high)
 
-## 依赖
-- SpinalHDL 1.9.4
-- Scala 2.13.10
-- SBT 1.9.7
+## Dependencies
+- SpinalHDL 1.14.1
+- Scala 2.11.12
+- SBT 1.8.0
 
-## 下一步改进
-1. 添加FIFO缓冲
-2. 支持硬件流控
-3. 添加中断支持
-4. 优化功耗
-
-## 作者
-使用Claude Code生成的SpinalHDL UART控制器。
+## License
+MIT License
