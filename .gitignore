@@ -1,0 +1,17 @@
+# SBT
+target/
+project/target/
+
+# IDE
+.idea/
+.bsp/
+.tools/
+
+# Simulation
+simWorkspace/
+
+# SBT launcher
+sbt-launch.jar
+
+# Generated RTL
+rtl/
