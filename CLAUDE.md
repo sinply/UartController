@@ -4,55 +4,46 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Build and Development Commands
 
-This project supports both SBT and Mill build tools. Generated Verilog files are placed in the `rtl/` directory.
+This project uses SBT with a WSL wrapper script. **Always use `scripts/sbtw.sh` instead of `sbt` directly.**
 
 ### Generating Verilog
 ```bash
-# Using SBT (default)
-sbt "runMain UartCtrl"
+# UART Controller
+scripts/sbtw.sh run "runMain UartCtrl"
 
-# Using Mill
-mill UartController.runMain UartCtrl
+# APB I2C Controller (framework implementation)
+scripts/sbtw.sh run "runMain apb_i2c.ApbI2cCtrlGen"
 ```
 
 ### Running Tests
 ```bash
-# Run all tests with SBT
-sbt ";Test/compile;Test/runMain UartCtrlTest"
+# Run all tests
+scripts/sbtw.sh test
 
-# Run tests with Mill
-mill UartController.test
+# Run specific test
+scripts/sbtw.sh run "testOnly UartCtrlTest"
 ```
+
+### Other Commands
+```bash
+# Clean build artifacts
+scripts/sbtw.sh run "clean"
+
+# Check environment status
+scripts/sbtw.sh check
+
+# List available modules
+scripts/sbtw.sh list
+```
+
+### Toolchain Versions
+- SBT: 1.8.0
+- Scala: 2.11.12
+- SpinalHDL: 1.14.1
 
 ### Test Structure
 - Test file: `src/test/scala/UartCtrlTest.scala`
-- Tests include:
-  1. Basic loopback
-  2. Parity NONE skip verification
-  3. Parity error detection (EVEN/ODD)
-  4. Frame error detection
-  5. Overflow error detection
-  6. Back-to-back frames
-  7. Random data streams
-  8. Error flag auto-clear
-  9. Data width variations (5-9 bits)
-  10. Stop bit variations (1-2 bits)
-  11. Baud rate configuration
-  12. Boundary conditions
-  13. Consecutive error recovery
-  14. FIFO stress test
-  15. Break detection
-  16. Dynamic baud rate (custom divWidth)
-  17. Custom RX FIFO depth
-
-### Clean Build
-```bash
-# Clean SBT targets
-sbt clean
-
-# Clean Mill targets
-mill clean
-```
+- Comprehensive tests: loopback, parity, frame/overflow errors, back-to-back frames, data width variations, FIFO stress, break detection
 
 ## Architecture Overview
 
@@ -141,11 +132,40 @@ mill clean
 
 ### File Organization
 - `src/main/scala/UartCtrl.scala`: Main implementation
-- `src/test/scala/UartCtrlTest.scala`: Comprehensive test suite
-- `build.sbt`: SBT build configuration (primary)
-- `rtl/`: Generated Verilog output directory
+- `src/test/scala/UartCtrlTest.scala`: Test suite
+- `build.sbt`: SBT build configuration
+- `rtl/`: Generated Verilog output
 
-### Dependencies
-- SpinalHDL 1.14.1
-- Scala 2.11.12
-- sbt 1.8.0
+## APB I2C Controller
+
+Located at `../APB_I2C_Controller/`. **Status: Framework implementation** - I2C state machine needs completion.
+
+**Structure:**
+- `I2cBus`: I2C bus interface implementing `IMasterSlave` trait
+- `I2cMasterCore`: Core I2C logic (simplified skeleton)
+- `ApbI2cCtrl`: APB3 slave interface (32-bit data width)
+
+**Registers:**
+| Offset | Register | Description |
+|--------|----------|-------------|
+| 0x00 | CTRL | Control (en, ien, sta, sto, rd, wr, ack) |
+| 0x04 | STATUS | Status (rxack, busy, tip, ifl) |
+| 0x08 | DATA | Data register |
+| 0x0C | ADDR | I2C slave address |
+| 0x10 | PRESCALE | Baud rate divisor |
+
+## Design Patterns
+
+- **IMasterSlave trait:** Bus interfaces implement this for proper direction handling with `master()`/`slave()` wrappers
+- **Register initialization:** Use `RegInit` with explicit initial values or `.getZero`
+- **State machines:** Define states using `SpinalEnum`, use `switch`/`is` for transitions
+- **Clock domains:** Configure via `ClockDomainConfig` for reset kind and active level
+
+## WSL Environment
+
+`scripts/sbtw.sh` wraps Windows sbt via `cmd.exe` to handle WSL path issues. See `scripts/ENVIRONMENT.md` for details.
+
+## Output
+
+- Generated Verilog: `rtl/` directory
+- Simulation artifacts: `simWorkspace/` (gitignored)

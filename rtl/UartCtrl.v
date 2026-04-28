@@ -1,6 +1,6 @@
 // Generator : SpinalHDL v1.14.1    git head : e3230fe124f961bcb2b5fc35bcc23044a541c122
 // Component : UartCtrl
-// Git hash  : 8f92d6d84dae297c9db64872d0402018ed632790
+// Git hash  : 5a182523977dadf1f56837c3445df76e1f235a86
 
 `timescale 1ns/1ps
 
@@ -18,6 +18,7 @@ module UartCtrl (
   output wire          io_frameError,
   output wire          io_overflowError,
   output wire          io_breakDetected,
+  output wire          io_txEmpty,
   input  wire          clk,
   input  wire          reset
 );
@@ -31,8 +32,16 @@ module UartCtrl (
   localparam RxSampleState_STOP = 2'd3;
 
   reg                 baudGen_1_io_alignHalf;
+  wire                txFifo_io_pop_ready;
+  wire                rxFifo_io_push_valid;
+  wire                rxFifo_io_flush;
   wire                baudGen_1_io_tick;
   wire                baudGen_1_io_halfTick;
+  wire                txFifo_io_push_ready;
+  wire                txFifo_io_pop_valid;
+  wire       [7:0]    txFifo_io_pop_payload;
+  wire       [2:0]    txFifo_io_occupancy;
+  wire       [2:0]    txFifo_io_availability;
   wire                rxFifo_io_push_ready;
   wire                rxFifo_io_pop_valid;
   wire       [7:0]    rxFifo_io_pop_payload;
@@ -46,13 +55,16 @@ module UartCtrl (
   wire                txParityBit;
   reg        [10:0]   txFrameBits;
   wire       [3:0]    txFrameLength;
-  wire                when_UartCtrl_l136;
-  wire                io_tx_fire;
-  wire                when_UartCtrl_l150;
+  wire                when_UartCtrl_l145;
+  wire                when_UartCtrl_l159;
   reg                 rxdMeta;
   reg                 rxdSync;
   reg                 rxdPrev;
   wire                fallingEdge;
+  reg                 breakDetectedReg;
+  reg        [12:0]   breakCounter;
+  wire                breakDetect;
+  reg        [10:0]   breakClearDelay;
   reg        [0:0]    rxStartStateView;
   reg        [1:0]    rxSampleStateView;
   reg                 startPulse;
@@ -64,28 +76,28 @@ module UartCtrl (
   reg                 halfPhase;
   reg                 frameDone;
   wire                rxSamplingBusy;
-  wire                when_UartCtrl_l187;
-  wire                when_UartCtrl_l195;
   wire                when_UartCtrl_l203;
+  wire                when_UartCtrl_l210;
+  wire                when_UartCtrl_l218;
+  wire                when_UartCtrl_l226;
   wire                samplePoint;
-  wire                when_UartCtrl_l221;
+  wire                when_UartCtrl_l234;
   wire                when_UartCtrl_l244;
-  wire                when_UartCtrl_l247;
+  wire                when_UartCtrl_l267;
+  wire                when_UartCtrl_l270;
   wire                expectedParity;
   wire                parityErr;
   wire                stopLowNow;
   wire                frameErr;
+  reg                 breakDetect_regNext;
   reg                 parityErrorReg;
   reg                 frameErrorReg;
   reg                 overflowErrorReg;
-  reg                 breakDetectedReg;
-  reg        [12:0]   breakCounter;
-  wire                breakDetect;
-  reg        [10:0]   breakClearDelay;
-  wire                when_UartCtrl_l300;
-  wire                when_UartCtrl_l302;
   wire                when_UartCtrl_l316;
-  wire                when_UartCtrl_l334;
+  wire                when_UartCtrl_l318;
+  wire                when_UartCtrl_l332;
+  wire                when_UartCtrl_l345;
+  wire                when_UartCtrl_l350;
   `ifndef SYNTHESIS
   reg [39:0] txStateView_string;
   reg [55:0] rxStartStateView_string;
@@ -101,14 +113,27 @@ module UartCtrl (
     .clk          (clk                   ), //i
     .reset        (reset                 )  //i
   );
+  StreamFifo txFifo (
+    .io_push_valid   (io_tx_valid                ), //i
+    .io_push_ready   (txFifo_io_push_ready       ), //o
+    .io_push_payload (io_tx_payload[7:0]         ), //i
+    .io_pop_valid    (txFifo_io_pop_valid        ), //o
+    .io_pop_ready    (txFifo_io_pop_ready        ), //i
+    .io_pop_payload  (txFifo_io_pop_payload[7:0] ), //o
+    .io_flush        (1'b0                       ), //i
+    .io_occupancy    (txFifo_io_occupancy[2:0]   ), //o
+    .io_availability (txFifo_io_availability[2:0]), //o
+    .clk             (clk                        ), //i
+    .reset           (reset                      )  //i
+  );
   StreamFifo rxFifo (
-    .io_push_valid   (frameDone                  ), //i
+    .io_push_valid   (rxFifo_io_push_valid       ), //i
     .io_push_ready   (rxFifo_io_push_ready       ), //o
     .io_push_payload (rxDataBits[7:0]            ), //i
     .io_pop_valid    (rxFifo_io_pop_valid        ), //o
     .io_pop_ready    (io_rx_ready                ), //i
     .io_pop_payload  (rxFifo_io_pop_payload[7:0] ), //o
-    .io_flush        (1'b0                       ), //i
+    .io_flush        (rxFifo_io_flush            ), //i
     .io_occupancy    (rxFifo_io_occupancy[2:0]   ), //o
     .io_availability (rxFifo_io_availability[2:0]), //o
     .clk             (clk                        ), //i
@@ -144,7 +169,7 @@ module UartCtrl (
     baudGen_1_io_alignHalf = 1'b0;
     case(rxStartStateView)
       RxStartState_IDLE : begin
-        if(when_UartCtrl_l187) begin
+        if(when_UartCtrl_l210) begin
           baudGen_1_io_alignHalf = 1'b1;
         end
       end
@@ -153,20 +178,22 @@ module UartCtrl (
     endcase
   end
 
+  assign io_tx_ready = txFifo_io_push_ready;
   assign txParityBit = 1'b0;
   always @(*) begin
     txFrameBits = 11'h7ff;
     txFrameBits[0] = 1'b0;
-    txFrameBits[8 : 1] = io_tx_payload;
+    txFrameBits[8 : 1] = txFifo_io_pop_payload;
   end
 
   assign txFrameLength = 4'b1010;
   assign io_txd = txdReg;
-  assign io_tx_ready = (! txBusy);
-  assign when_UartCtrl_l136 = (! txBusy);
-  assign io_tx_fire = (io_tx_valid && io_tx_ready);
-  assign when_UartCtrl_l150 = (txBitsLeft == 4'b0001);
+  assign txFifo_io_pop_ready = (! txBusy);
+  assign when_UartCtrl_l145 = (! txBusy);
+  assign when_UartCtrl_l159 = (txBitsLeft == 4'b0001);
+  assign io_txEmpty = ((txFifo_io_occupancy == 3'b000) && (! txBusy));
   assign fallingEdge = (rxdPrev && (! rxdSync));
+  assign breakDetect = (13'h1458 <= breakCounter);
   always @(*) begin
     startPulse = 1'b0;
     case(rxStartStateView)
@@ -174,7 +201,7 @@ module UartCtrl (
       end
       default : begin
         if(baudGen_1_io_halfTick) begin
-          if(when_UartCtrl_l195) begin
+          if(when_UartCtrl_l218) begin
             startPulse = 1'b1;
           end
         end
@@ -186,7 +213,7 @@ module UartCtrl (
     edgePulse = 1'b0;
     case(rxStartStateView)
       RxStartState_IDLE : begin
-        if(when_UartCtrl_l187) begin
+        if(when_UartCtrl_l210) begin
           edgePulse = 1'b1;
         end
       end
@@ -206,7 +233,7 @@ module UartCtrl (
       end
       default : begin
         if(samplePoint) begin
-          if(when_UartCtrl_l247) begin
+          if(when_UartCtrl_l270) begin
             frameDone = 1'b1;
           end
         end
@@ -215,24 +242,28 @@ module UartCtrl (
   end
 
   assign rxSamplingBusy = (rxSampleStateView != RxSampleState_IDLE);
-  assign when_UartCtrl_l187 = (fallingEdge && (! rxSamplingBusy));
-  assign when_UartCtrl_l195 = (! rxdSync);
-  assign when_UartCtrl_l203 = (baudGen_1_io_halfTick && rxSamplingBusy);
+  assign when_UartCtrl_l203 = (breakDetectedReg && rxSamplingBusy);
+  assign when_UartCtrl_l210 = ((fallingEdge && (! rxSamplingBusy)) && (! breakDetectedReg));
+  assign when_UartCtrl_l218 = ((! rxdSync) && (! breakDetectedReg));
+  assign when_UartCtrl_l226 = (baudGen_1_io_halfTick && rxSamplingBusy);
   assign samplePoint = (baudGen_1_io_halfTick && halfPhase);
-  assign when_UartCtrl_l221 = (bitCounter == 3'b111);
-  assign when_UartCtrl_l244 = (! rxdSync);
-  assign when_UartCtrl_l247 = (bitCounter == 3'b000);
+  assign when_UartCtrl_l234 = (startPulse && (! breakDetectedReg));
+  assign when_UartCtrl_l244 = (bitCounter == 3'b111);
+  assign when_UartCtrl_l267 = (! rxdSync);
+  assign when_UartCtrl_l270 = (bitCounter == 3'b000);
   assign expectedParity = 1'b0;
   assign parityErr = 1'b0;
   assign stopLowNow = (((rxSampleStateView == RxSampleState_STOP) && samplePoint) && (! rxdSync));
   assign frameErr = (stopLowSeen || stopLowNow);
+  assign rxFifo_io_push_valid = (frameDone && (! breakDetectedReg));
+  assign rxFifo_io_flush = (breakDetect && (! breakDetect_regNext));
   assign io_rx_valid = rxFifo_io_pop_valid;
   assign io_rx_payload = rxFifo_io_pop_payload;
-  assign breakDetect = (13'h1458 <= breakCounter);
-  assign when_UartCtrl_l300 = (! rxdSync);
-  assign when_UartCtrl_l302 = (breakCounter < 13'h1458);
-  assign when_UartCtrl_l316 = (11'h364 <= breakClearDelay);
-  assign when_UartCtrl_l334 = (frameDone && (! rxFifo_io_push_ready));
+  assign when_UartCtrl_l316 = (! rxdSync);
+  assign when_UartCtrl_l318 = (breakCounter < 13'h1458);
+  assign when_UartCtrl_l332 = (11'h364 <= breakClearDelay);
+  assign when_UartCtrl_l345 = (frameDone && (! breakDetectedReg));
+  assign when_UartCtrl_l350 = ((frameDone && (! rxFifo_io_push_ready)) && (! breakDetectedReg));
   assign io_parityError = parityErrorReg;
   assign io_frameError = frameErrorReg;
   assign io_overflowError = overflowErrorReg;
@@ -247,6 +278,9 @@ module UartCtrl (
       rxdMeta <= 1'b1;
       rxdSync <= 1'b1;
       rxdPrev <= 1'b1;
+      breakDetectedReg <= 1'b0;
+      breakCounter <= 13'h0;
+      breakClearDelay <= 11'h0;
       rxStartStateView <= RxStartState_IDLE;
       rxSampleStateView <= RxSampleState_IDLE;
       rxDataBits <= 8'h0;
@@ -254,17 +288,15 @@ module UartCtrl (
       stopLowSeen <= 1'b0;
       bitCounter <= 3'b000;
       halfPhase <= 1'b0;
+      breakDetect_regNext <= 1'b0;
       parityErrorReg <= 1'b0;
       frameErrorReg <= 1'b0;
       overflowErrorReg <= 1'b0;
-      breakDetectedReg <= 1'b0;
-      breakCounter <= 13'h0;
-      breakClearDelay <= 11'h0;
     end else begin
-      if(when_UartCtrl_l136) begin
+      if(when_UartCtrl_l145) begin
         txStateView <= TxState_IDLE;
         txdReg <= 1'b1;
-        if(io_tx_fire) begin
+        if(txFifo_io_pop_valid) begin
           txBusy <= 1'b1;
           txStateView <= TxState_SHIFT;
           txShifter <= txFrameBits;
@@ -275,7 +307,7 @@ module UartCtrl (
         if(baudGen_1_io_tick) begin
           txdReg <= txShifter[0];
           txShifter <= {1'b1,txShifter[10 : 1]};
-          if(when_UartCtrl_l150) begin
+          if(when_UartCtrl_l159) begin
             txBitsLeft <= 4'b0000;
             txBusy <= 1'b0;
           end else begin
@@ -286,9 +318,13 @@ module UartCtrl (
       rxdMeta <= io_rxd;
       rxdSync <= rxdMeta;
       rxdPrev <= rxdSync;
+      if(when_UartCtrl_l203) begin
+        rxSampleStateView <= RxSampleState_IDLE;
+        halfPhase <= 1'b0;
+      end
       case(rxStartStateView)
         RxStartState_IDLE : begin
-          if(when_UartCtrl_l187) begin
+          if(when_UartCtrl_l210) begin
             rxStartStateView <= RxStartState_CONFIRM;
           end
         end
@@ -298,13 +334,13 @@ module UartCtrl (
           end
         end
       endcase
-      if(when_UartCtrl_l203) begin
+      if(when_UartCtrl_l226) begin
         halfPhase <= (! halfPhase);
       end
       case(rxSampleStateView)
         RxSampleState_IDLE : begin
           halfPhase <= 1'b0;
-          if(startPulse) begin
+          if(when_UartCtrl_l234) begin
             bitCounter <= 3'b000;
             stopLowSeen <= 1'b0;
             rxSampleStateView <= RxSampleState_DATA;
@@ -313,7 +349,7 @@ module UartCtrl (
         RxSampleState_DATA : begin
           if(samplePoint) begin
             rxDataBits[bitCounter] <= rxdSync;
-            if(when_UartCtrl_l221) begin
+            if(when_UartCtrl_l244) begin
               bitCounter <= 3'b000;
               rxSampleStateView <= RxSampleState_STOP;
             end else begin
@@ -330,10 +366,10 @@ module UartCtrl (
         end
         default : begin
           if(samplePoint) begin
-            if(when_UartCtrl_l244) begin
+            if(when_UartCtrl_l267) begin
               stopLowSeen <= 1'b1;
             end
-            if(when_UartCtrl_l247) begin
+            if(when_UartCtrl_l270) begin
               rxSampleStateView <= RxSampleState_IDLE;
             end else begin
               bitCounter <= (bitCounter + 3'b001);
@@ -341,8 +377,9 @@ module UartCtrl (
           end
         end
       endcase
-      if(when_UartCtrl_l300) begin
-        if(when_UartCtrl_l302) begin
+      breakDetect_regNext <= breakDetect;
+      if(when_UartCtrl_l316) begin
+        if(when_UartCtrl_l318) begin
           breakCounter <= (breakCounter + 13'h0001);
         end
         if(breakDetect) begin
@@ -353,7 +390,7 @@ module UartCtrl (
         breakCounter <= 13'h0;
         if(breakDetectedReg) begin
           breakClearDelay <= (breakClearDelay + 11'h001);
-          if(when_UartCtrl_l316) begin
+          if(when_UartCtrl_l332) begin
             breakDetectedReg <= 1'b0;
           end
         end
@@ -363,11 +400,11 @@ module UartCtrl (
         frameErrorReg <= 1'b0;
         overflowErrorReg <= 1'b0;
       end
-      if(frameDone) begin
+      if(when_UartCtrl_l345) begin
         parityErrorReg <= parityErr;
         frameErrorReg <= frameErr;
       end
-      if(when_UartCtrl_l334) begin
+      if(when_UartCtrl_l350) begin
         overflowErrorReg <= 1'b1;
       end
     end
@@ -375,6 +412,8 @@ module UartCtrl (
 
 
 endmodule
+
+//StreamFifo_1 replaced by StreamFifo
 
 module StreamFifo (
   input  wire          io_push_valid,

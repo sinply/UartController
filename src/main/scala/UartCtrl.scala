@@ -8,6 +8,7 @@ case class UartCtrlGenerics(
     stopBits: Int = 1,
     parity: spinal.core.SpinalEnumElement[ParityType.type] = ParityType.NONE,
     rxDepth: Int = 4,
+    txDepth: Int = 4,
     divWidth: Int = -1  // -1 means auto-calculate based on default baudRate
 )
 
@@ -56,6 +57,7 @@ class UartCtrl(val generics: UartCtrlGenerics) extends Component {
   require(dataWidth >= 5 && dataWidth <= 9, s"dataWidth must be in [5, 9], got $dataWidth")
   require(stopBits >= 1 && stopBits <= 2, s"stopBits must be in [1, 2], got $stopBits")
   require(rxDepth >= 1, s"rxDepth must be >= 1, got $rxDepth")
+  require(txDepth >= 1, s"txDepth must be >= 1, got $txDepth")
 
   private val defaultDivisor = (clockFrequency / baudRate).toInt
   require(defaultDivisor > 1, s"clockFrequency/baudRate must be > 1, got $defaultDivisor")
@@ -83,6 +85,7 @@ class UartCtrl(val generics: UartCtrlGenerics) extends Component {
     val frameError = out Bool()
     val overflowError = out Bool()
     val breakDetected = out Bool()
+    val txEmpty = out Bool()
   }
 
   val baudGen = new BaudGen(effectiveDivWidth, defaultDivisor)
@@ -100,7 +103,7 @@ class UartCtrl(val generics: UartCtrlGenerics) extends Component {
   }
 
   // ----------------------------
-  // TX: FrameBuilder -> Serializer
+  // TX: FrameBuilder -> Serializer with TX FIFO
   // ----------------------------
   val txStateView = Reg(TxState()) init (TxState.IDLE)
   val txBusy = Reg(Bool()) init (False)
@@ -108,11 +111,17 @@ class UartCtrl(val generics: UartCtrlGenerics) extends Component {
   val txBitsLeft = Reg(UInt(log2Up(maxFrameBits + 1) bits)) init (0)
   val txdReg = Reg(Bool()) init (True)
 
+  // TX FIFO
+  val txFifo = StreamFifo(Bits(dataWidth bits), txDepth)
+  txFifo.io.push.valid := io.tx.valid
+  txFifo.io.push.payload := io.tx.payload
+  io.tx.ready := txFifo.io.push.ready
+
   val txParityBit = Bool()
   if (isEvenParity) {
-    txParityBit := io.tx.payload.xorR
+    txParityBit := txFifo.io.pop.payload.xorR
   } else if (isOddParity) {
-    txParityBit := !io.tx.payload.xorR
+    txParityBit := !txFifo.io.pop.payload.xorR
   } else {
     txParityBit := False
   }
@@ -120,7 +129,7 @@ class UartCtrl(val generics: UartCtrlGenerics) extends Component {
   val txFrameBits = Bits(maxFrameBits bits)
   txFrameBits := B(maxFrameBits bits, default -> True)
   txFrameBits(0) := False
-  txFrameBits(dataWidth downto 1) := io.tx.payload
+  txFrameBits(dataWidth downto 1) := txFifo.io.pop.payload
   if (hasParity) {
     txFrameBits(1 + dataWidth) := txParityBit
   }
@@ -131,12 +140,12 @@ class UartCtrl(val generics: UartCtrlGenerics) extends Component {
   )
 
   io.txd := txdReg
-  io.tx.ready := !txBusy
+  txFifo.io.pop.ready := !txBusy
 
   when(!txBusy) {
     txStateView := TxState.IDLE
     txdReg := True
-    when(io.tx.fire) {
+    when(txFifo.io.pop.valid) {
       txBusy := True
       txStateView := TxState.SHIFT
       txShifter := txFrameBits
@@ -156,6 +165,8 @@ class UartCtrl(val generics: UartCtrlGenerics) extends Component {
     }
   }
 
+  io.txEmpty := (txFifo.io.occupancy === 0) && !txBusy
+
   // ----------------------------
   // RX: LineSync -> StartQualifier -> BitSampler -> FrameChecker -> StreamFifo
   // ----------------------------
@@ -163,6 +174,12 @@ class UartCtrl(val generics: UartCtrlGenerics) extends Component {
   val rxdSync = RegNext(rxdMeta) init (True)
   val rxdPrev = RegNext(rxdSync) init (True)
   val fallingEdge = rxdPrev && !rxdSync
+
+  // Break detection registers (declared early for RX pipeline gating)
+  val breakDetectedReg = Reg(Bool()) init (False)
+  val breakCounter = Reg(UInt(log2Up(breakThreshold + 1) bits)) init (0)
+  val breakDetect = breakCounter >= breakThreshold
+  val breakClearDelay = Reg(UInt(log2Up(defaultDivisor * 3) bits)) init (0)
 
   val rxStartStateView = Reg(RxStartState()) init (RxStartState.IDLE)
   val rxSampleStateView = Reg(RxSampleState()) init (RxSampleState.IDLE)
@@ -182,9 +199,15 @@ class UartCtrl(val generics: UartCtrlGenerics) extends Component {
 
   val rxSamplingBusy = rxSampleStateView =/= RxSampleState.IDLE
 
+  // Abort RX pipeline during break condition
+  when(breakDetectedReg && rxSamplingBusy) {
+    rxSampleStateView := RxSampleState.IDLE
+    halfPhase := False
+  }
+
   switch(rxStartStateView) {
     is(RxStartState.IDLE) {
-      when(fallingEdge && !rxSamplingBusy) {
+      when(fallingEdge && !rxSamplingBusy && !breakDetectedReg) {
         edgePulse := True
         baudGen.io.alignHalf := True
         rxStartStateView := RxStartState.CONFIRM
@@ -192,7 +215,7 @@ class UartCtrl(val generics: UartCtrlGenerics) extends Component {
     }
     is(RxStartState.CONFIRM) {
       when(baudGen.io.halfTick) {
-        when(!rxdSync) {
+        when(!rxdSync && !breakDetectedReg) {
           startPulse := True
         }
         rxStartStateView := RxStartState.IDLE
@@ -208,7 +231,7 @@ class UartCtrl(val generics: UartCtrlGenerics) extends Component {
   switch(rxSampleStateView) {
     is(RxSampleState.IDLE) {
       halfPhase := False
-      when(startPulse) {
+      when(startPulse && !breakDetectedReg) {
         bitCounter := 0
         stopLowSeen := False
         rxSampleStateView := RxSampleState.DATA
@@ -275,8 +298,9 @@ class UartCtrl(val generics: UartCtrlGenerics) extends Component {
 
   // RX FIFO for buffering received data with configurable depth
   val rxFifo = StreamFifo(Bits(dataWidth bits), rxDepth)
-  rxFifo.io.push.valid := frameDone
+  rxFifo.io.push.valid := frameDone && !breakDetectedReg
   rxFifo.io.push.payload := rxDataBits
+  rxFifo.io.flush := breakDetect && !RegNext(breakDetect, False)
 
   io.rx.valid := rxFifo.io.pop.valid
   io.rx.payload := rxFifo.io.pop.payload
@@ -288,14 +312,6 @@ class UartCtrl(val generics: UartCtrlGenerics) extends Component {
   val parityErrorReg = Reg(Bool()) init (False)
   val frameErrorReg = Reg(Bool()) init (False)
   val overflowErrorReg = Reg(Bool()) init (False)
-  val breakDetectedReg = Reg(Bool()) init (False)
-
-  // Break detection: count consecutive low samples
-  val breakCounter = Reg(UInt(log2Up(breakThreshold + 1) bits)) init (0)
-  val breakDetect = breakCounter >= breakThreshold
-
-  // Counter for break clear delay (wait a few bit times after RX goes high)
-  val breakClearDelay = Reg(UInt(log2Up(defaultDivisor * 3) bits)) init (0)
 
   when(!rxdSync) {
     // RX is low - count and set break flag
@@ -326,12 +342,12 @@ class UartCtrl(val generics: UartCtrlGenerics) extends Component {
     // Don't auto-clear break error on edge
   }
 
-  when(frameDone) {
+  when(frameDone && !breakDetectedReg) {
     parityErrorReg := parityErr
     frameErrorReg := frameErr
   }
 
-  when(frameDone && !rxFifo.io.push.ready) {
+  when(frameDone && !rxFifo.io.push.ready && !breakDetectedReg) {
     overflowErrorReg := True
   }
 

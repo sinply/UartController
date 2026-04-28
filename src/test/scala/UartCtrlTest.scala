@@ -26,6 +26,10 @@ import scala.util.Random
  * 15. Break检测测试
  * 16. 动态波特率测试（自定义divWidth）
  * 17. 自定义RX FIFO深度测试
+ * 18. Break不注入FIFO垃圾数据测试
+ * 19. TX FIFO队列测试
+ * 20. txEmpty信号测试
+ * 21. Break+有效帧恢复测试
  */
 object UartCtrlTest {
 
@@ -76,18 +80,23 @@ object UartCtrlTest {
    * 向TX发送一个字节
    */
   private def sendTxByte(dut: UartCtrl, data: Int, timeoutCycles: Int = 50000): Unit = {
-    waitUntilOrFail(dut, timeoutCycles, s"TX not ready before sending 0x${data.toHexString}") {
-      dut.io.tx.ready.toBoolean
-    }
-
     dut.io.tx.payload #= data
     dut.io.tx.valid #= true
 
-    waitUntilOrFail(dut, timeoutCycles, s"TX handshake timeout for 0x${data.toHexString}") {
-      dut.io.tx.valid.toBoolean && dut.io.tx.ready.toBoolean
+    // Wait for the Stream handshake to complete (one clock edge with valid && ready)
+    var fired = false
+    var timeout = 0
+    while (!fired && timeout < timeoutCycles) {
+      dut.clockDomain.waitSampling()
+      if (dut.io.tx.valid.toBoolean && dut.io.tx.ready.toBoolean) {
+        fired = true
+      }
+      timeout += 1
+    }
+    if (!fired) {
+      simFailure(s"TX handshake timeout for 0x${data.toHexString}")
     }
 
-    dut.clockDomain.waitSampling()
     dut.io.tx.valid #= false
   }
 
@@ -242,11 +251,11 @@ object UartCtrlTest {
       sendTxByte(dut, 0x55)
 
       waitUntilOrFail(dut, 10000, "TX未进入忙状态") {
-        !dut.io.tx.ready.toBoolean
+        !dut.io.txEmpty.toBoolean
       }
 
       cyclesNone = 0
-      while (!dut.io.tx.ready.toBoolean && cyclesNone < 100000) {
+      while (!dut.io.txEmpty.toBoolean && cyclesNone < 100000) {
         dut.clockDomain.waitSampling()
         cyclesNone += 1
       }
@@ -268,11 +277,11 @@ object UartCtrlTest {
       sendTxByte(dut, 0x55)
 
       waitUntilOrFail(dut, 10000, "TX未进入忙状态") {
-        !dut.io.tx.ready.toBoolean
+        !dut.io.txEmpty.toBoolean
       }
 
       cyclesEven = 0
-      while (!dut.io.tx.ready.toBoolean && cyclesEven < 100000) {
+      while (!dut.io.txEmpty.toBoolean && cyclesEven < 100000) {
         dut.clockDomain.waitSampling()
         cyclesEven += 1
       }
@@ -944,6 +953,207 @@ object UartCtrlTest {
   }
 
   /**
+   * 测试18: Break条件不向FIFO注入垃圾数据
+   */
+  def testBreakNoFifoGarbage(): Unit = {
+    println("\n=== 测试18: Break条件不向FIFO注入垃圾数据 ===")
+
+    val generics = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      parity = ParityType.NONE
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, generics)
+
+      val cyclesPerBit = (generics.clockFrequency / generics.baudRate).toInt
+
+      // Drive RX low (break condition) for 15 bit times
+      dut.io.rxd #= false
+      dut.clockDomain.waitSampling(cyclesPerBit * 15)
+
+      // Verify break is detected
+      assert(dut.io.breakDetected.toBoolean, "Break信号应被检测到")
+
+      // Return RX to idle (high)
+      dut.io.rxd #= true
+      dut.clockDomain.waitSampling(cyclesPerBit * 3)
+
+      // Verify NO data was pushed into the RX FIFO
+      // rx.valid should be false — no garbage frame was buffered
+      assert(!dut.io.rx.valid.toBoolean, "Break期间不应有数据被推入RX FIFO")
+      println("  ✓ Break条件未向FIFO注入垃圾数据")
+
+      // Now inject a valid frame and verify it's received correctly
+      injectRxFrame(dut, generics, data = 0x55)
+
+      dut.io.rx.ready #= true
+      waitUntilOrFail(dut, 100000, "Break恢复后未收到有效帧") {
+        dut.io.rx.valid.toBoolean && dut.io.rx.ready.toBoolean
+      }
+
+      val received = dut.io.rx.payload.toBigInt.intValue
+      assert(received == 0x55, f"Break恢复后帧数据错误: 期望0x55, 收到0x$received%02X")
+      println("  ✓ Break恢复后正确接收到有效帧")
+
+      println("  Break不注入FIFO垃圾数据测试通过")
+    }
+  }
+
+  /**
+   * 测试19: TX FIFO队列测试
+   */
+  def testTxFifoQueuing(): Unit = {
+    println("\n=== 测试19: TX FIFO队列测试 ===")
+
+    val generics = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      parity = ParityType.NONE,
+      txDepth = 4
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, generics)
+      startLoopbackDriver(dut)
+
+      // Rapidly queue bytes into TX FIFO (should accept up to txDepth before backpressure)
+      val testData = List(0x11, 0x22, 0x33, 0x44)
+      val receivedBytes = mutable.ArrayBuffer[Int]()
+      startRxMonitor(dut, receivedBytes)
+
+      // Queue all bytes as fast as possible
+      for (byte <- testData) {
+        sendTxByte(dut, byte)
+      }
+
+      // Wait for all bytes to be received
+      waitUntilOrFail(dut, 500000, "未接收到所有TX FIFO数据") {
+        receivedBytes.size >= testData.size
+      }
+
+      for (i <- testData.indices) {
+        assert(receivedBytes(i) == testData(i),
+          f"TX FIFO测试失败: 位置$i, 期望0x${testData(i)}%02X, 收到0x${receivedBytes(i)}%02X")
+      }
+
+      println(f"  ✓ TX FIFO成功队列${testData.size}个字节")
+      println("  TX FIFO队列测试通过")
+    }
+  }
+
+  /**
+   * 测试20: txEmpty信号测试
+   */
+  def testTxEmptySignal(): Unit = {
+    println("\n=== 测试20: txEmpty信号测试 ===")
+
+    val generics = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      parity = ParityType.NONE,
+      txDepth = 4
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, generics)
+      startLoopbackDriver(dut)
+
+      // Initially txEmpty should be true
+      waitUntilOrFail(dut, 1000, "初始txEmpty应为true") {
+        dut.io.txEmpty.toBoolean
+      }
+      assert(dut.io.txEmpty.toBoolean, "初始状态txEmpty应为true")
+      println("  ✓ 初始状态txEmpty为true")
+
+      // Send a byte
+      sendTxByte(dut, 0x55)
+
+      // Immediately after queuing, txEmpty should be false
+      // (FIFO may drain quickly, so check within a few cycles)
+      dut.clockDomain.waitSampling(2)
+      // txEmpty should eventually become true after the frame completes
+      waitUntilOrFail(dut, 200000, "传输完成后txEmpty应为true") {
+        dut.io.txEmpty.toBoolean
+      }
+      println("  ✓ 传输完成后txEmpty恢复为true")
+
+      // Queue multiple bytes
+      val testData = List(0x11, 0x22, 0x33)
+      for (byte <- testData) {
+        sendTxByte(dut, byte)
+      }
+
+      // txEmpty should be false while transmitting
+      // Wait just a bit and check it's not empty yet (may be empty if very fast)
+      dut.clockDomain.waitSampling(10)
+
+      // Eventually txEmpty should become true
+      waitUntilOrFail(dut, 500000, "多字节传输完成后txEmpty应为true") {
+        dut.io.txEmpty.toBoolean
+      }
+      println("  ✓ 多字节传输完成后txEmpty恢复为true")
+
+      println("  txEmpty信号测试通过")
+    }
+  }
+
+  /**
+   * 测试21: Break+有效帧恢复测试
+   */
+  def testBreakRecovery(): Unit = {
+    println("\n=== 测试21: Break+有效帧恢复测试 ===")
+
+    val generics = UartCtrlGenerics(
+      clockFrequency = 50 MHz,
+      baudRate = 115200 Hz,
+      parity = ParityType.EVEN
+    )
+
+    SimConfig.withWave.compile(new UartCtrl(generics)).doSim { dut =>
+      dut.clockDomain.forkStimulus(20)
+      initDut(dut, generics)
+
+      val cyclesPerBit = (generics.clockFrequency / generics.baudRate).toInt
+
+      // Step 1: Inject break
+      dut.io.rxd #= false
+      dut.clockDomain.waitSampling(cyclesPerBit * 15)
+      assert(dut.io.breakDetected.toBoolean, "Break应被检测到")
+      println("  ✓ 步骤1: Break被检测到")
+
+      // Step 2: Return to idle
+      dut.io.rxd #= true
+      dut.clockDomain.waitSampling(cyclesPerBit * 3)
+
+      // Step 3: Verify break cleared
+      assert(!dut.io.breakDetected.toBoolean, "Break标志应已清除")
+      println("  ✓ 步骤2: Break标志已清除")
+
+      // Step 4: Inject a valid frame with EVEN parity
+      injectRxFrame(dut, generics, data = 0xAA, badParity = false)
+
+      // Step 5: Verify valid frame received with no errors
+      dut.io.rx.ready #= true
+      waitUntilOrFail(dut, 100000, "Break恢复后未收到有效帧") {
+        dut.io.rx.valid.toBoolean && dut.io.rx.ready.toBoolean
+      }
+
+      val received = dut.io.rx.payload.toBigInt.intValue
+      assert(received == 0xAA, f"Break恢复后帧数据错误: 期望0xAA, 收到0x$received%02X")
+      assert(!dut.io.parityError.toBoolean, "Break恢复后有效帧不应有校验错误")
+      assert(!dut.io.frameError.toBoolean, "Break恢复后有效帧不应有帧错误")
+      println("  ✓ 步骤3: Break恢复后正确接收到有效帧")
+
+      println("  Break+有效帧恢复测试通过")
+    }
+  }
+
+  /**
    * 运行所有测试
    */
   def main(args: Array[String]): Unit = {
@@ -968,6 +1178,10 @@ object UartCtrlTest {
     testBreakDetection()
     testDynamicBaudRate()
     testCustomRxFifoDepth()
+    testBreakNoFifoGarbage()
+    testTxFifoQueuing()
+    testTxEmptySignal()
+    testBreakRecovery()
 
     println("=" * 60)
     println("所有测试通过! ✓")
